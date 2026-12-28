@@ -1302,7 +1302,7 @@ static void draw_log_browser(struct LogView *v, int rows, int cols)
 
         if (row == 0 && log_rec_count > 0) {
             const struct LogRec *r = &log_recs[sel];
-            char info[192];
+            char info[256];
             int has_res = strcmp(r->result, "-") != 0;
             int has_dur = strcmp(r->duration, "--:--") != 0;
             if (has_res && has_dur)
