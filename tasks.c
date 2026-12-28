@@ -1,4 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -43,13 +47,59 @@ static void run_task(int choice)
     exit(1);
 }
 
+/* 信号处理时只记一件事，稍后由父进程在主流程里回收。 */
+static volatile sig_atomic_t finished;
+
+static void on_child(int sig)
+{
+    (void)sig;
+    finished = 1;
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
+    struct sigaction sa = {.sa_handler = on_child, .sa_flags = SA_NOCLDSTOP | SA_RESTART};
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, NULL) < 0) {
+        perror("sigaction");
+        return 1;
+    }
     int choice;
     while ((choice = menu()) >= '1' && choice <= '3') {
-        printf("已提交任务 %c\n", choice);
-        run_task(choice);
+        /* 子进程负责等时间、跑任务。父进程留在终端管理它。 */
+        finished = 0;
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            continue;
+        }
+        if (pid == 0) {
+            run_task(choice);
+            _exit(0);
+        }
+        printf("已提交任务 %c  子进程 PID=%d\n", choice, pid);
+        puts("输入 k 回车终止，任务结束后自动返回菜单。");
+        struct pollfd input = {STDIN_FILENO, POLLIN, 0};
+        while (!finished) {
+            /* 等待键盘时也能被 SIGCHLD 唤醒。超时可防止信号恰好在
+             * 进入 poll 之前到达，造成父进程一直等按键。 */
+            int n = poll(&input, 1, 200);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n != 0) {
+                char line[64];
+                if (n < 0 || !fgets(line, sizeof line, stdin) || line[0] == 'k')
+                    kill(pid, SIGTERM);
+            }
+        }
+        int status;
+        if (waitpid(pid, &status, 0) == -1)
+            perror("waitpid");
+        else if (WIFEXITED(status))
+            printf("任务结束，退出码 %d\n", WEXITSTATUS(status));
+        else
+            printf("任务已终止，信号 %d\n", WTERMSIG(status));
     }
     return 0;
 }
