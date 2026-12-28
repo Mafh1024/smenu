@@ -14,7 +14,7 @@ static int menu(void)
 {
     puts("\n任务控制台  |  ↑ ↓ 选择，回车提交，q 退出");
     FILE *fp = popen("printf '%s\\n' '1.定时报时（每2秒）' '2.磁盘空间（3秒后）' "
-                     "'3.检查文件（含缺失文件）' '0.退出' | ./smenu -l -d", "r");
+                     "'3.检查文件（含缺失文件）' '4.查看任务日志' '0.退出' | ./smenu -l -d", "r");
     if (!fp) {
         perror("打开菜单");
         exit(1);
@@ -56,7 +56,24 @@ static void on_child(int sig)
     finished = 1;
 }
 
-static void monitor(pid_t pid, int output)
+static void show_log(void)
+{
+    FILE *file = fopen("tasks.log", "r");
+    if (!file) {
+        if (errno == ENOENT)
+            puts("还没有任务记录。");
+        else
+            perror("读取日志");
+        return;
+    }
+    puts("── 历史记录 tasks.log ──");
+    char line[1024];
+    while (fgets(line, sizeof line, file))
+        fputs(line, stdout);
+    fclose(file);
+}
+
+static void monitor(pid_t pid, int output, FILE *logfile)
 {
     /* 同时等管道和键盘。子进程退出时，最后几行可能还在管道里，
      * 所以既要收到 SIGCHLD，也要一直读到 EOF。 */
@@ -72,9 +89,14 @@ static void monitor(pid_t pid, int output)
         if (fds[0].revents) {
             char buf[1024];
             ssize_t n = read(output, buf, sizeof buf);
-            if (n > 0)
+            if (n > 0) {
+                /* 一次 read 可能只读到半行，按实际字节数写两份。 */
                 fwrite(buf, 1, n, stdout);
-            else if (n == 0 || errno != EINTR) {
+                if (logfile) {
+                    fwrite(buf, 1, n, logfile);
+                    fflush(logfile);
+                }
+            } else if (n == 0 || errno != EINTR) {
                 if (n < 0)
                     perror("read");
                 fds[0].fd = -1;
@@ -99,7 +121,11 @@ int main(void)
         return 1;
     }
     int choice;
-    while ((choice = menu()) >= '1' && choice <= '3') {
+    while ((choice = menu()) >= '1' && choice <= '4') {
+        if (choice == '4') {
+            show_log();
+            continue;
+        }
         /* 子进程负责等时间、跑任务。父进程留在终端管理它。 */
         int fd[2];
         if (pipe(fd) < 0) {
@@ -130,14 +156,32 @@ int main(void)
         printf("已提交任务 %c  子进程 PID=%d\n", choice, pid);
         puts("输入 k 回车终止，任务结束后自动返回菜单。");
         puts("── 管道回显（stdout + stderr）──");
-        monitor(pid, fd[0]);
+        /* 追加写入，重新启动控制台也能看到以前的任务。 */
+        FILE *logfile = fopen("tasks.log", "a");
+        if (logfile) {
+            time_t now = time(NULL);
+            fprintf(logfile, "\n任务 %c  PID=%d  %s", choice, pid, ctime(&now));
+            fflush(logfile);
+        } else {
+            perror("写入日志");
+        }
+        monitor(pid, fd[0], logfile);
         int status;
+        char result[80];
         if (waitpid(pid, &status, 0) == -1)
-            perror("waitpid");
+            snprintf(result, sizeof result, "回收子进程失败");
         else if (WIFEXITED(status))
-            printf("任务结束，退出码 %d\n", WEXITSTATUS(status));
+            snprintf(result, sizeof result, "任务结束，退出码 %d", WEXITSTATUS(status));
         else
-            printf("任务已终止，信号 %d\n", WTERMSIG(status));
+            snprintf(result, sizeof result, "任务已终止，信号 %d", WTERMSIG(status));
+        puts(result);
+        if (logfile) {
+            fprintf(logfile, "%s\n", result);
+            if (ferror(logfile))
+                perror("保存日志");
+            if (fclose(logfile) != 0)
+                perror("关闭日志");
+        }
     }
     return 0;
 }
