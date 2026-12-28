@@ -14,6 +14,7 @@
 
 #define CYAN   "\033[1;96m"
 #define DIM    "\033[37m"
+#define GRAY   "\033[90m"
 #define END    "\033[0m"
 #define HOT    "\033[1;30;106m"
 #define YELLOW "\033[1;93m"
@@ -21,7 +22,9 @@
 #define RED    "\033[1;91m"
 
 #define MAX_TASKS 3
-#define FEED_LINES 3
+#define TOOLBAR_COUNT 5
+#define CARD_RIGHT_COL 56
+#define FEED_LINES 4
 #define REFRESH_INTERVAL_MS 500
 #define CLEANUP_WAIT_MS 1000
 
@@ -65,13 +68,14 @@ static struct termios normal;
 static int term_saved = 0;
 
 static struct Task tasks[MAX_TASKS];
-static int selected_slot = 0;
-static int selected_action = 0;  /* 0=暂停, 1=继续, 2=终止 */
+static int selected_row = 0;     /* 0..2 为任务卡片，3 为底部功能工具栏 */
+static int selected_action = 0;  /* 卡片内：0=暂停, 1=继续, 2=终止 */
+static int toolbar_idx = 0;      /* 工具栏：0=L, 1=C, 2=N, 3=X, 4=Q */
 static unsigned long done_counter = 0;
 
 static char feed[FEED_LINES][200];
 static int feed_count = 0;
-static char notice[96] = "";
+static char notice[120] = "";
 
 static volatile sig_atomic_t sigchld_flag = 0;
 static volatile sig_atomic_t stop_requested = 0;
@@ -314,17 +318,21 @@ static void clip_utf8_cols(const char *src, char *dst, size_t dst_size, int max_
     dst[o] = '\0';
 }
 
-/* 沿用原版 42 列三格圆角卡片；空闲 5 行零噪声，运行/结束多 1 行紧凑状态。 */
+/* 54 列三格圆角卡片：空闲保持原版 5 行比例，全部边框显式着色确保 360° 全包边。 */
 static void render_card(int idx, const struct Task *t, int is_sel)
 {
     const char *buttons[] = {"P 暂停", "R 继续", "K 终止"};
     const char *colors[] = {YELLOW, GREEN, RED};
-    const char *padding[] = {"     ", "    ", "     "};
-    const char *edge = is_sel ? CYAN : "\033[90m";
+    const char *lpad[] = {"     ", "     ", "     "};
+    const char *rpad[] = {"      ", "     ", "      "};
+    const char *edge = is_sel ? CYAN : GRAY;
     const char *title = (t->state == TASK_EMPTY) ? task_titles[idx + 1] : t->name;
 
-    printf("%s  ╭────────────────────────────────────────╮\033[K\n", edge);
-    printf("  │                %s%s%s", is_sel ? HOT : DIM, title, END);
+    printf("%s  ╭────────────────────────────────────────────────────╮%s\033[K\n", edge, END);
+    printf("%s  │%s %s%d%s\033[26G%s%s%s",
+           edge, END,
+           is_sel ? CYAN : GRAY, idx + 1, END,
+           is_sel ? HOT : DIM, title, END);
     if (t->state != TASK_EMPTY) {
         const char *st_text = "运行中";
         const char *st_col = GREEN;
@@ -341,12 +349,12 @@ static void render_card(int idx, const struct Task *t, int is_sel)
             st_text = "已终止";
             st_col = RED;
         }
-        printf("\033[34G%s%s%s", st_col, st_text, END);
+        printf("\033[48G%s%s%s", st_col, st_text, END);
     }
-    printf("\033[44G%s│\033[K\n", edge);
+    printf("\033[%dG%s│%s\033[K\n", CARD_RIGHT_COL, edge, END);
 
     if (t->state != TASK_EMPTY) {
-        char info[128], clipped[96];
+        char info[160], clipped[120];
         if (!t->exited && is_task_active(t)) {
             long sec = calc_elapsed(&t->start_mono);
             char mem[16];
@@ -356,77 +364,118 @@ static void render_card(int idx, const struct Task *t, int is_sel)
                 snprintf(mem, sizeof mem, "-");
             const char *pstate = t->proc_state[0] ? t->proc_state : "-";
             const char *sc = (pstate[0] == 'T') ? YELLOW : DIM;
-            snprintf(info, sizeof info, "%ld  %s  %02ld:%02ld  %s",
+            snprintf(info, sizeof info, "PID:%ld  %s  %02ld:%02ld  内存:%s",
                      (long)t->pid, pstate, sec / 60, sec % 60, mem);
-            clip_utf8_cols(info, clipped, sizeof clipped, 38);
-            printf("  │  %s%s%s\033[44G%s│\033[K\n", sc, clipped, END, edge);
+            clip_utf8_cols(info, clipped, sizeof clipped, 48);
+            printf("%s  │%s  %s%s%s\033[%dG%s│%s\033[K\n",
+                   edge, END, sc, clipped, END, CARD_RIGHT_COL, edge, END);
         } else {
             const char *res = t->result[0] ? t->result : "回收中";
-            snprintf(info, sizeof info, "%ld  %s  %02ld:%02ld",
+            snprintf(info, sizeof info, "PID:%ld  %s  耗时:%02ld:%02ld",
                      (long)t->pid, res, t->elapsed_sec / 60, t->elapsed_sec % 60);
-            clip_utf8_cols(info, clipped, sizeof clipped, t->err_lines > 0 ? 31 : 38);
-            printf("  │  %s%s%s", DIM, clipped, END);
+            clip_utf8_cols(info, clipped, sizeof clipped, t->err_lines > 0 ? 41 : 48);
+            printf("%s  │%s  %s%s%s", edge, END, DIM, clipped, END);
             if (t->err_lines > 0)
                 printf(" %sERR:%d%s", RED, t->err_lines, END);
-            printf("\033[44G%s│\033[K\n", edge);
+            printf("\033[%dG%s│%s\033[K\n", CARD_RIGHT_COL, edge, END);
         }
     }
 
-    printf("  ├─────────────┬────────────┬─────────────┤\033[K\n  │");
+    printf("%s  ├─────────────────┬────────────────┬─────────────────┤%s\033[K\n", edge, END);
+    printf("%s  │%s", edge, END);
     for (int j = 0; j < 3; j++) {
         int active_btn = is_sel && is_task_active(t) && selected_action == j;
-        printf("  %s%s%s%s%s│", colors[j], active_btn ? "\033[7m" : "",
-               buttons[j], END, padding[j]);
+        printf("%s%s%s%s%s%s%s│%s",
+               lpad[j], colors[j], active_btn ? "\033[7m" : "",
+               buttons[j], END, rpad[j], edge, END);
     }
-    printf("\033[K\n  ╰────────────────────────────────────────╯%s\033[K\n", END);
+    printf("\033[K\n%s  ╰────────────────────────────────────────────────────╯%s\033[K\n", edge, END);
+}
+
+/* 同宽 54 列显性 5 按钮工具栏，同样 360° 全包边着色。 */
+static void render_toolbar(int is_sel)
+{
+    const char *labels[TOOLBAR_COUNT] = {
+        "L 日志", "C 拓展(smenu)", "N 并发报时", "X 清空", "Q 退出"
+    };
+    const char *edge = is_sel ? CYAN : GRAY;
+
+    printf("%s  ╭────────────────────────────────────────────────────╮%s\033[K\n", edge, END);
+    printf("%s  │%s  ", edge, END);
+    for (int j = 0; j < TOOLBAR_COUNT; j++) {
+        int active_btn = is_sel && toolbar_idx == j;
+        const char *col = active_btn ? HOT : (j == 4 ? RED : DIM);
+        printf("%s%s%s%s", col, labels[j], END, j + 1 < TOOLBAR_COUNT ? "  " : "");
+    }
+    printf("\033[%dG%s│%s\033[K\n", CARD_RIGHT_COL, edge, END);
+    printf("%s  ╰────────────────────────────────────────────────────╯%s\033[K\n", edge, END);
 }
 
 static void render_dashboard(void)
 {
     int active = active_task_count();
-    printf("\033[H" CYAN "  smenu" END "   /   Linux 任务控制台\033[K\n");
+    printf("\033[H" CYAN "  smenu" END "  /  Linux 任务调度控制台");
+    printf("\033[45G%s活跃: %d/%d%s\033[K\n",
+           active > 0 ? GREEN : GRAY, active, MAX_TASKS, END);
     if (notice[0])
         printf("  %s%s%s\033[K\n", YELLOW, notice, END);
     else
-        printf("\033[K\n");
+        printf("  %s↑↓ 选卡片或工具栏  ←→ 选按钮  Enter 确认  p/r/k 控任务%s\033[K\n",
+               GRAY, END);
 
     for (int i = 0; i < MAX_TASKS; i++)
-        render_card(i, &tasks[i], i == selected_slot);
+        render_card(i, &tasks[i], selected_row == i);
+    render_toolbar(selected_row == MAX_TASKS);
 
     if (feed_count > 0) {
+        printf(CYAN "  ── 实时输出（双管道按行标注）──" END "\033[K\n");
         for (int i = 0; i < feed_count; i++) {
-            char clipped[140];
-            clip_utf8_cols(feed[i], clipped, sizeof clipped, 64);
+            char clipped[160];
+            clip_utf8_cols(feed[i], clipped, sizeof clipped, 70);
             printf("  %s%s%s\033[K\n", DIM, clipped, END);
         }
+    } else {
+        printf("  %s── 实时输出：暂无（启动任务后在此滚动显示）──%s\033[K\n",
+               GRAY, END);
     }
-
-    if (active > 0)
-        printf("\n  ↑↓ 切换  ←→/Enter 或 p/r/k 控制  1-3 提交  q 退出\033[K\n");
-    else
-        printf("\n  c 自定义  l 日志  ↑↓ 选择  Enter 启动  q 退出\033[K\n");
     printf("\033[J");
 }
 
-/* 空闲时调用原版 smenu 选择命令，执行仍走统一任务进程管理。 */
+/* 拓展命令入口：直接回车打开内置实用菜单（smenu），手输命令仅作拓展。 */
 static int commands(char *selected_command, size_t size)
 {
     char line[1024], choice[1024];
-    puts(CYAN "\n  自定义命令" END "   输入候选命令，多个命令用英文逗号分隔");
-    printf("  例如  ls -l,df -h,pwd   |   空行返回\n  > ");
-    if (!fgets(line, sizeof line, stdin) || line[0] == '\n')
+    static const char *preset_items =
+        "pwd\n"
+        "ls -l smenu.c missing-demo.txt\n"
+        "uname -a\n"
+        "uptime\n"
+        "df -h .\n"
+        "free -h\n";
+
+    puts(CYAN "\n  拓展命令" END "（原版 smenu 菜单）");
+    puts("  直接回车：打开内置常用命令菜单（含正常/错误双输出示例）");
+    printf("  也可输入自定义命令（逗号分隔），输入 q 返回\n  > ");
+    if (!fgets(line, sizeof line, stdin))
         return 0;
-    if (!strchr(line, '\n')) {
-        int c;
-        while ((c = getchar()) != '\n' && c != EOF) {}
-        puts("命令过长，已取消。");
-        return 0;
+    if (line[0] == '\n') {
+        setenv("SMENU_ITEMS", preset_items, 1);
+    } else {
+        if (!strchr(line, '\n')) {
+            int c;
+            while ((c = getchar()) != '\n' && c != EOF) {}
+            puts("命令过长，已取消。");
+            return 0;
+        }
+        if ((line[0] == 'q' || line[0] == 'Q') && line[1] == '\n')
+            return 0;
+        char sep = strchr(line, ',') ? ',' : ' ';
+        for (char *p = line; *p; p++)
+            if (*p == sep)
+                *p = '\n';
+        setenv("SMENU_ITEMS", line, 1);
     }
-    char sep = strchr(line, ',') ? ',' : ' ';
-    for (char *p = line; *p; p++)
-        if (*p == sep)
-            *p = '\n';
-    setenv("SMENU_ITEMS", line, 1);
+
     FILE *fp = popen("printf '%s' \"$SMENU_ITEMS\" | ./smenu -W '\n' -l -d", "r");
     unsetenv("SMENU_ITEMS");
     if (!fp) {
@@ -475,7 +524,7 @@ static int timer_settings(int *interval, int *count)
 static const char *task_name(int choice)
 {
     if (choice == '5')
-        return "自定义命令";
+        return "拓展命令";
     if (choice >= '1' && choice <= '4')
         return task_titles[choice - '0'];
     return "未知任务";
@@ -595,7 +644,7 @@ static void run_task_child(int choice, int interval, int count, const char *cust
         execlp("free", "free", "-h", (char *)NULL);
     } else if (choice == '5') {
         execlp("sh", "sh", "-c", custom_cmd, (char *)NULL);
-        perror("执行自定义命令");
+        perror("执行拓展命令");
         _exit(127);
     }
     perror("执行命令");
@@ -764,18 +813,18 @@ static int submit_task(int choice, int interval, int count, const char *custom_c
 {
     int idx = find_slot_for(choice);
     if (idx < 0) {
-        set_notice("最多同时运行 %d 个任务", MAX_TASKS);
+        set_notice("最多同时运行 %d 个任务，请先终止或等待结束", MAX_TASKS);
         return 0;
     }
     int out_pipe[2], err_pipe[2];
     if (pipe(out_pipe) < 0) {
-        set_notice("创建管道失败");
+        set_notice("创建 stdout 管道失败");
         return 0;
     }
     if (pipe(err_pipe) < 0) {
         close(out_pipe[0]);
         close(out_pipe[1]);
-        set_notice("创建管道失败");
+        set_notice("创建 stderr 管道失败");
         return 0;
     }
     set_cloexec(out_pipe[0]);
@@ -838,7 +887,7 @@ static int submit_task(int choice, int interval, int count, const char *custom_c
     clock_gettime(CLOCK_MONOTONIC, &t->start_mono);
     update_proc_info(t);
 
-    selected_slot = idx;
+    selected_row = idx;
     selected_action = 0;
     notice[0] = '\0';
 
@@ -879,6 +928,7 @@ static void control_task(struct Task *t, int cmd)
 
 static void clear_finished_slots(void)
 {
+    int cleared = 0;
     for (int i = 0; i < MAX_TASKS; i++) {
         if (tasks[i].state != TASK_EMPTY && is_task_reusable(&tasks[i])) {
             int slot = tasks[i].slot;
@@ -887,9 +937,13 @@ static void clear_finished_slots(void)
             tasks[i].out.fd = -1;
             tasks[i].err.fd = -1;
             tasks[i].vm_rss_kb = -1;
+            cleared++;
         }
     }
-    notice[0] = '\0';
+    if (cleared > 0)
+        set_notice("已清空 %d 个已结束任务槽", cleared);
+    else
+        set_notice("当前没有已结束的任务槽可清空");
 }
 
 /* 退出前温和终止并排空管道，1 秒后兜底 SIGKILL。 */
@@ -977,67 +1031,11 @@ static void launch_preset(int choice, int *need_full_clear)
     submit_task(choice, interval, count, NULL);
 }
 
-static void handle_key_event(int c, int *need_full_clear)
+static void trigger_toolbar_item(int idx, int *need_full_clear)
 {
-    if (c == 0)
-        return;
-    if (c == 'q' || c == 'Q') {
-        stop_requested = 1;
-        return;
-    }
-    if (c == 256 + 'A') {
-        selected_slot = (selected_slot + MAX_TASKS - 1) % MAX_TASKS;
-        return;
-    }
-    if (c == 256 + 'B') {
-        selected_slot = (selected_slot + 1) % MAX_TASKS;
-        return;
-    }
-    if (c == 256 + 'C') {
-        selected_action = (selected_action + 1) % 3;
-        return;
-    }
-    if (c == 256 + 'D') {
-        selected_action = (selected_action + 2) % 3;
-        return;
-    }
-    if (c == '\n') {
-        if (is_task_active(&tasks[selected_slot]))
-            control_task(&tasks[selected_slot], "prk"[selected_action]);
-        else
-            launch_preset('1' + selected_slot, need_full_clear);
-        return;
-    }
-    if (c == 'p' || c == 'P' || c == 'r' || c == 'R' || c == 'k' || c == 'K') {
-        control_task(&tasks[selected_slot], c);
-        return;
-    }
-    if (c == 'x' || c == 'X') {
-        clear_finished_slots();
-        return;
-    }
-    if (c >= '1' && c <= '3') {
-        launch_preset(c, need_full_clear);
-        return;
-    }
-    if (c == 'c' || c == 'C') {
+    if (idx == 0) {
         if (active_task_count() > 0) {
-            set_notice("运行中请先结束再使用自定义命令");
-            return;
-        }
-        char custom_cmd[1024] = "";
-        keyboard(0);
-        printf("\033[2J\033[H");
-        int ok = commands(custom_cmd, sizeof custom_cmd);
-        keyboard(1);
-        *need_full_clear = 1;
-        if (ok)
-            submit_task('5', 0, 0, custom_cmd);
-        return;
-    }
-    if (c == 'l' || c == 'L') {
-        if (active_task_count() > 0) {
-            set_notice("运行中请先结束再查看日志");
+            set_notice("有任务运行中，请先结束或按 K 终止后再查看日志");
             return;
         }
         keyboard(0);
@@ -1048,6 +1046,90 @@ static void handle_key_event(int c, int *need_full_clear)
         keyboard(1);
         *need_full_clear = 1;
         notice[0] = '\0';
+    } else if (idx == 1) {
+        if (active_task_count() > 0) {
+            set_notice("有任务运行中，请先结束或按 K 终止后再打开 smenu 菜单");
+            return;
+        }
+        char custom_cmd[1024] = "";
+        keyboard(0);
+        printf("\033[2J\033[H");
+        int ok = commands(custom_cmd, sizeof custom_cmd);
+        keyboard(1);
+        *need_full_clear = 1;
+        if (ok)
+            submit_task('5', 0, 0, custom_cmd);
+    } else if (idx == 2) {
+        submit_task('1', 2, 30, NULL);
+    } else if (idx == 3) {
+        clear_finished_slots();
+    } else if (idx == 4) {
+        stop_requested = 1;
+    }
+}
+
+static void handle_key_event(int c, int *need_full_clear)
+{
+    if (c == 0)
+        return;
+    if (c == 'q' || c == 'Q') {
+        stop_requested = 1;
+        return;
+    }
+    if (c == 256 + 'A') {
+        selected_row = (selected_row + MAX_TASKS) % (MAX_TASKS + 1);
+        return;
+    }
+    if (c == 256 + 'B') {
+        selected_row = (selected_row + 1) % (MAX_TASKS + 1);
+        return;
+    }
+    if (c == 256 + 'C') {
+        if (selected_row == MAX_TASKS)
+            toolbar_idx = (toolbar_idx + 1) % TOOLBAR_COUNT;
+        else
+            selected_action = (selected_action + 1) % 3;
+        return;
+    }
+    if (c == 256 + 'D') {
+        if (selected_row == MAX_TASKS)
+            toolbar_idx = (toolbar_idx + TOOLBAR_COUNT - 1) % TOOLBAR_COUNT;
+        else
+            selected_action = (selected_action + 2) % 3;
+        return;
+    }
+    if (c == '\n') {
+        if (selected_row == MAX_TASKS)
+            trigger_toolbar_item(toolbar_idx, need_full_clear);
+        else if (is_task_active(&tasks[selected_row]))
+            control_task(&tasks[selected_row], "prk"[selected_action]);
+        else
+            launch_preset('1' + selected_row, need_full_clear);
+        return;
+    }
+    if (c == 'p' || c == 'P' || c == 'r' || c == 'R' || c == 'k' || c == 'K') {
+        if (selected_row < MAX_TASKS)
+            control_task(&tasks[selected_row], c);
+        return;
+    }
+    if (c == 'n' || c == 'N') {
+        trigger_toolbar_item(2, need_full_clear);
+        return;
+    }
+    if (c == 'x' || c == 'X') {
+        trigger_toolbar_item(3, need_full_clear);
+        return;
+    }
+    if (c >= '1' && c <= '3') {
+        launch_preset(c, need_full_clear);
+        return;
+    }
+    if (c == 'c' || c == 'C') {
+        trigger_toolbar_item(1, need_full_clear);
+        return;
+    }
+    if (c == 'l' || c == 'L') {
+        trigger_toolbar_item(0, need_full_clear);
     }
 }
 
