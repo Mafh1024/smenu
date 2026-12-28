@@ -467,7 +467,7 @@ static int commands(char *selected_command, size_t size)
     char line[1024], choice[1024];
     static const char *preset_items =
         "pwd\n"
-        "ls -l smenu.c missing-demo.txt\n"
+        "ls -l upstream/smenu.c missing-demo.txt\n"
         "uname -a\n"
         "uptime\n"
         "df -h .\n"

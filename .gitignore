@@ -1,11 +1,5 @@
-# 原版 ./build.sh 和课程控制台的本地编译产物
-/.deps/
-/Makefile
-/config.h
-/config.log
-/config.status
-/stamp-h1
-/*.o
+/build/
+/local/
 /smenu
 /tasks
 /tasks.log
