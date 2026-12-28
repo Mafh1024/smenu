@@ -94,7 +94,7 @@ static void commands(void)
     int picked = fgets(choice, sizeof choice, fp) != NULL;
     if (pclose(fp) == 0 && picked) {
         printf(CYAN "  $ %s\n" END, choice);
-        system(choice);
+        if (system(choice) == -1) perror("system");
     }
 }
 
