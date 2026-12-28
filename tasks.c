@@ -73,6 +73,13 @@ static void show_log(void)
     fclose(file);
 }
 
+/* 停着的进程要先收到终止请求，再唤醒它去处理，避免一直等。 */
+static void terminate_task(pid_t pid)
+{
+    kill(pid, SIGTERM);
+    kill(pid, SIGCONT);
+}
+
 static void monitor(pid_t pid, int output, FILE *logfile)
 {
     /* 同时等管道和键盘。子进程退出时，最后几行可能还在管道里，
@@ -83,7 +90,7 @@ static void monitor(pid_t pid, int output, FILE *logfile)
             if (errno == EINTR)
                 continue;
             perror("poll");
-            kill(pid, SIGTERM);
+            terminate_task(pid);
             break;
         }
         if (fds[0].revents) {
@@ -104,8 +111,18 @@ static void monitor(pid_t pid, int output, FILE *logfile)
         }
         if (!finished && fds[1].revents) {
             char line[64];
-            if (!fgets(line, sizeof line, stdin) || line[0] == 'k')
-                kill(pid, SIGTERM);
+            if (!fgets(line, sizeof line, stdin) || line[0] == 'k') {
+                terminate_task(pid);
+                fds[1].fd = -1;
+            } else if (line[0] == 'p') {
+                if (kill(pid, SIGSTOP) == 0)
+                    puts("已暂停，输入 r 继续或 k 终止。");
+            } else if (line[0] == 'r') {
+                if (kill(pid, SIGCONT) == 0)
+                    puts("已继续。");
+            } else {
+                puts("请输入 p、r 或 k，然后回车。");
+            }
         }
     }
     close(output);
@@ -154,7 +171,7 @@ int main(void)
         /* 父进程只读。如果这里不关写端，读完数据后还会等不到 EOF。 */
         close(fd[1]);
         printf("已提交任务 %c  子进程 PID=%d\n", choice, pid);
-        puts("输入 k 回车终止，任务结束后自动返回菜单。");
+        puts("p 暂停  |  r 继续  |  k 终止  （输入字母后回车）");
         puts("── 管道回显（stdout + stderr）──");
         /* 追加写入，重新启动控制台也能看到以前的任务。 */
         FILE *logfile = fopen("tasks.log", "a");
@@ -165,7 +182,10 @@ int main(void)
         } else {
             perror("写入日志");
         }
+        /* Ctrl+C 由任务处理，父进程留下来读完输出并回收它。 */
+        signal(SIGINT, SIG_IGN);
         monitor(pid, fd[0], logfile);
+        signal(SIGINT, SIG_DFL);
         int status;
         char result[80];
         if (waitpid(pid, &status, 0) == -1)
