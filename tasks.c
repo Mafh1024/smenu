@@ -56,6 +56,39 @@ static void on_child(int sig)
     finished = 1;
 }
 
+static void monitor(pid_t pid, int output)
+{
+    /* 同时等管道和键盘。子进程退出时，最后几行可能还在管道里，
+     * 所以既要收到 SIGCHLD，也要一直读到 EOF。 */
+    struct pollfd fds[] = {{output, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+    while (!finished || fds[0].fd >= 0) {
+        if (poll(fds, 2, 200) < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("poll");
+            kill(pid, SIGTERM);
+            break;
+        }
+        if (fds[0].revents) {
+            char buf[1024];
+            ssize_t n = read(output, buf, sizeof buf);
+            if (n > 0)
+                fwrite(buf, 1, n, stdout);
+            else if (n == 0 || errno != EINTR) {
+                if (n < 0)
+                    perror("read");
+                fds[0].fd = -1;
+            }
+        }
+        if (!finished && fds[1].revents) {
+            char line[64];
+            if (!fgets(line, sizeof line, stdin) || line[0] == 'k')
+                kill(pid, SIGTERM);
+        }
+    }
+    close(output);
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
@@ -68,31 +101,36 @@ int main(void)
     int choice;
     while ((choice = menu()) >= '1' && choice <= '3') {
         /* 子进程负责等时间、跑任务。父进程留在终端管理它。 */
+        int fd[2];
+        if (pipe(fd) < 0) {
+            perror("pipe");
+            continue;
+        }
         finished = 0;
         pid_t pid = fork();
         if (pid < 0) {
             perror("fork");
+            close(fd[0]);
+            close(fd[1]);
             continue;
         }
         if (pid == 0) {
+            /* 子进程只写。把 1 和 2 都接到写端，连 ls 的报错也能收到。 */
+            close(fd[0]);
+            if (dup2(fd[1], STDOUT_FILENO) < 0 || dup2(fd[1], STDERR_FILENO) < 0) {
+                perror("dup2");
+                _exit(1);
+            }
+            close(fd[1]);
             run_task(choice);
             _exit(0);
         }
+        /* 父进程只读。如果这里不关写端，读完数据后还会等不到 EOF。 */
+        close(fd[1]);
         printf("已提交任务 %c  子进程 PID=%d\n", choice, pid);
         puts("输入 k 回车终止，任务结束后自动返回菜单。");
-        struct pollfd input = {STDIN_FILENO, POLLIN, 0};
-        while (!finished) {
-            /* 等待键盘时也能被 SIGCHLD 唤醒。超时可防止信号恰好在
-             * 进入 poll 之前到达，造成父进程一直等按键。 */
-            int n = poll(&input, 1, 200);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n != 0) {
-                char line[64];
-                if (n < 0 || !fgets(line, sizeof line, stdin) || line[0] == 'k')
-                    kill(pid, SIGTERM);
-            }
-        }
+        puts("── 管道回显（stdout + stderr）──");
+        monitor(pid, fd[0]);
         int status;
         if (waitpid(pid, &status, 0) == -1)
             perror("waitpid");
