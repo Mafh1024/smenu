@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -329,7 +330,7 @@ static void render_card(int idx, const struct Task *t, int is_sel)
     const char *title = (t->state == TASK_EMPTY) ? task_titles[idx + 1] : t->name;
 
     printf("%s  ╭────────────────────────────────────────────────────╮%s\033[K\n", edge, END);
-    printf("%s  │%s %s%d%s\033[26G%s%s%s",
+    printf("\033[2K%s  │%s %s%d%s\033[26G%s%s%s",
            edge, END,
            is_sel ? CYAN : GRAY, idx + 1, END,
            is_sel ? HOT : DIM, title, END);
@@ -367,14 +368,14 @@ static void render_card(int idx, const struct Task *t, int is_sel)
             snprintf(info, sizeof info, "PID:%ld  %s  %02ld:%02ld  内存:%s",
                      (long)t->pid, pstate, sec / 60, sec % 60, mem);
             clip_utf8_cols(info, clipped, sizeof clipped, 48);
-            printf("%s  │%s  %s%s%s\033[%dG%s│%s\033[K\n",
+            printf("\033[2K%s  │%s  %s%s%s\033[%dG%s│%s\033[K\n",
                    edge, END, sc, clipped, END, CARD_RIGHT_COL, edge, END);
         } else {
             const char *res = t->result[0] ? t->result : "回收中";
             snprintf(info, sizeof info, "PID:%ld  %s  耗时:%02ld:%02ld",
                      (long)t->pid, res, t->elapsed_sec / 60, t->elapsed_sec % 60);
             clip_utf8_cols(info, clipped, sizeof clipped, t->err_lines > 0 ? 41 : 48);
-            printf("%s  │%s  %s%s%s", edge, END, DIM, clipped, END);
+            printf("\033[2K%s  │%s  %s%s%s", edge, END, DIM, clipped, END);
             if (t->err_lines > 0)
                 printf(" %sERR:%d%s", RED, t->err_lines, END);
             printf("\033[%dG%s│%s\033[K\n", CARD_RIGHT_COL, edge, END);
@@ -401,7 +402,7 @@ static void render_toolbar(int is_sel)
     const char *edge = is_sel ? CYAN : GRAY;
 
     printf("%s  ╭────────────────────────────────────────────────────╮%s\033[K\n", edge, END);
-    printf("%s  │%s  ", edge, END);
+    printf("\033[2K%s  │%s  ", edge, END);
     for (int j = 0; j < TOOLBAR_COUNT; j++) {
         int active_btn = is_sel && toolbar_idx == j;
         const char *col = active_btn ? HOT : (j == 4 ? RED : DIM);
@@ -411,15 +412,31 @@ static void render_toolbar(int is_sel)
     printf("%s  ╰────────────────────────────────────────────────────╯%s\033[K\n", edge, END);
 }
 
-static void render_dashboard(void)
+static void render_dashboard(int rows, int cols)
 {
+    // 标题和提示 2 行、每张卡片 5 行、有任务的卡片再加 1 行、
+    // 工具栏 3 行、输出标题 1 行。末行不换行，避免推动终端滚屏。
+    int fixed_rows = 2 + MAX_TASKS * 5 + 3 + 1;
+    for (int i = 0; i < MAX_TASKS; i++)
+        fixed_rows += tasks[i].state != TASK_EMPTY;
+
+    if (rows < fixed_rows || cols < CARD_RIGHT_COL) {
+        char message[120];
+        clip_utf8_cols("请放大终端窗口以显示控制台（Q 退出）",
+                       message, sizeof message, cols);
+        printf("\033[H%s\033[J", message);
+        return;
+    }
+
     int active = active_task_count();
     printf("\033[H" CYAN "  smenu" END "  /  Linux 任务调度控制台");
     printf("\033[45G%s活跃: %d/%d%s\033[K\n",
            active > 0 ? GREEN : GRAY, active, MAX_TASKS, END);
-    if (notice[0])
-        printf("  %s%s%s\033[K\n", YELLOW, notice, END);
-    else
+    if (notice[0]) {
+        char clipped[120];
+        clip_utf8_cols(notice, clipped, sizeof clipped, cols - 2);
+        printf("  %s%s%s\033[K\n", YELLOW, clipped, END);
+    } else
         printf("  %s↑↓ 选卡片或工具栏  ←→ 选按钮  Enter 确认  p/r/k 控任务%s\033[K\n",
                GRAY, END);
 
@@ -428,14 +445,16 @@ static void render_dashboard(void)
     render_toolbar(selected_row == MAX_TASKS);
 
     if (feed_count > 0) {
-        printf(CYAN "  ── 实时输出（双管道按行标注）──" END "\033[K\n");
-        for (int i = 0; i < feed_count; i++) {
+        printf(CYAN "  ── 实时输出（双管道按行标注）──" END "\033[K");
+        int visible = rows - fixed_rows;
+        int first = feed_count > visible ? feed_count - visible : 0;
+        for (int i = first; i < feed_count; i++) {
             char clipped[160];
-            clip_utf8_cols(feed[i], clipped, sizeof clipped, 70);
-            printf("  %s%s%s\033[K\n", DIM, clipped, END);
+            clip_utf8_cols(feed[i], clipped, sizeof clipped, cols - 2);
+            printf("\n  %s%s%s\033[K", DIM, clipped, END);
         }
     } else {
-        printf("  %s── 实时输出：暂无（启动任务后在此滚动显示）──%s\033[K\n",
+        printf("  %s── 实时输出：暂无（启动任务后在此滚动显示）──%s\033[K",
                GRAY, END);
     }
     printf("\033[J");
@@ -1138,6 +1157,7 @@ static void run_dashboard(void)
     struct timespec last_refresh;
     clock_gettime(CLOCK_MONOTONIC, &last_refresh);
     int need_redraw = 1, need_full_clear = 1;
+    int rows = 24, cols = 80;
     keyboard(1);
 
     while (!stop_requested) {
@@ -1166,12 +1186,21 @@ static void run_dashboard(void)
             }
         }
 
+        struct winsize size;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 &&
+            size.ws_row && size.ws_col &&
+            (rows != size.ws_row || cols != size.ws_col)) {
+            rows = size.ws_row;
+            cols = size.ws_col;
+            need_redraw = need_full_clear = 1;
+        }
+
         if (need_redraw) {
             if (need_full_clear) {
                 printf("\033[2J\033[H");
                 need_full_clear = 0;
             }
-            render_dashboard();
+            render_dashboard(rows, cols);
             need_redraw = 0;
         }
 
