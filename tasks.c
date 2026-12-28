@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -81,7 +82,7 @@ static char notice[120] = "";
 static volatile sig_atomic_t sigchld_flag = 0;
 static volatile sig_atomic_t stop_requested = 0;
 
-static const char *task_titles[] = {"", "定时报时", "磁盘空间", "内存状态", "任务日志"};
+static const char *task_titles[] = {"", "定时报时", "回环测速", "目录监控", "任务日志"};
 
 /* 正常退出或收到终止信号时恢复终端回显和行缓冲。 */
 static void restore_terminal(void)
@@ -658,9 +659,36 @@ static void run_task_child(int choice, int interval, int count, const char *cust
         _exit(0);
     }
     if (choice == '2') {
-        execlp("df", "df", "-h", ".", (char *)NULL);
+        /* 只测本机回环，离线也能观察序号和往返延迟。 */
+        execlp("ping", "ping", "-n", "-c", "60", "127.0.0.1", (char *)NULL);
     } else if (choice == '3') {
-        execlp("free", "free", "-h", (char *)NULL);
+        /* 每次重新打开当前目录，统计顶层条目，跳过 . 和 ..。 */
+        int previous = -1;
+        for (int i = 1; i <= 60; i++) {
+            DIR *dir = opendir(".");
+            if (!dir) {
+                perror("打开目录");
+                _exit(1);
+            }
+            int entries = 0;
+            struct dirent *item;
+            errno = 0;
+            while ((item = readdir(dir)) != NULL)
+                if (strcmp(item->d_name, ".") && strcmp(item->d_name, ".."))
+                    entries++;
+            if (errno) {
+                perror("读取目录");
+                closedir(dir);
+                _exit(1);
+            }
+            closedir(dir);
+            printf("扫描 %d/60  目录条目 %d  变化 %+d\n", i, entries,
+                   previous < 0 ? 0 : entries - previous);
+            previous = entries;
+            if (i < 60)
+                sleep(2);
+        }
+        _exit(0);
     } else if (choice == '5') {
         execlp("sh", "sh", "-c", custom_cmd, (char *)NULL);
         perror("执行拓展命令");
