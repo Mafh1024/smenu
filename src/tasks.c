@@ -29,6 +29,11 @@
 #define FEED_LINES 4
 #define REFRESH_INTERVAL_MS 500
 #define CLEANUP_WAIT_MS 1000
+#define SAMPLE_MS 200       /* 吞吐 / 时间轴采样周期 */
+#define SPARK_N 14          /* 吞吐曲线点数 */
+#define TL_N 10             /* 状态时间轴格数 */
+#define KEY_PGUP 1001       /* key() 对 PgUp 的返回值 */
+#define KEY_PGDN 1002       /* key() 对 PgDn 的返回值 */
 
 enum TaskState {
     TASK_EMPTY = 0,
@@ -57,7 +62,21 @@ struct Task {
     int wait_status;
     struct StreamBuf out;
     struct StreamBuf err;
-    struct timespec start_mono;
+    double start_ts;        /* CLOCK_MONOTONIC 起点（秒） */
+    double paused_secs;     /* 累计暂停时长（秒） */
+    double pause_started;   /* 这一段暂停的开始时刻 */
+    int paused_timing;      /* 1 表示正在累计暂停 */
+    int choice;             /* 1 报时 / 2 磁盘 / 3 内存 / 5 拓展命令 */
+    int interval;           /* 报时间隔（秒） */
+    int count;              /* 报时总次数 */
+    int prog_cur;           /* 已完成的报时次数 */
+    double prog_mark;       /* 上次报时时的有效运行时刻 */
+    unsigned long tick_bytes;   /* 本采样窗口内读到的字节数 */
+    unsigned long peak_bytes;   /* 单窗口峰值字节数 */
+    unsigned long spark[SPARK_N];
+    char tl[TL_N];          /* 'R' 运行 / 'P' 暂停 / ' ' 初始 */
+    int total_lines;        /* 已完成输出行数 */
+    unsigned long long total_bytes;
     long elapsed_sec;
     char proc_state[32];    /* /proc/<pid>/status 的 State */
     long vm_rss_kb;         /* /proc/<pid>/status 的 VmRSS (kB) */
@@ -136,11 +155,28 @@ static int key(void)
         return '\n';
     if (ch != 27)
         return ch;
+    /* 读到 ESC 后再收完整转义序列：方向键 3 字节，PgUp/PgDn 是 ESC [ 5 ~ 四字节 */
+    unsigned char seq[8];
+    int len = 0;
     struct pollfd in = {STDIN_FILENO, POLLIN, 0};
-    for (int i = 0; i < 2; i++)
-        if (poll(&in, 1, 80) <= 0 || read(STDIN_FILENO, &ch, 1) != 1)
-            return 0;
-    return 256 + ch;
+    while (len < 7) {
+        if (poll(&in, 1, 50) <= 0 || read(STDIN_FILENO, &ch, 1) != 1)
+            break;
+        seq[len++] = ch;
+        if (len == 1 && ch != '[' && ch != 'O')
+            break;
+        if (len >= 2 && (ch == '~' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')))
+            break;
+    }
+    if (len == 0)
+        return 0;                       /* 单独一个 Esc */
+    if (len == 2 && (seq[0] == '[' || seq[0] == 'O'))
+        return 256 + seq[1];            /* 方向键：256+'A'.. */
+    if (len == 3 && seq[0] == '[' && seq[1] == '5')
+        return KEY_PGUP;
+    if (len == 3 && seq[0] == '[' && seq[1] == '6')
+        return KEY_PGDN;
+    return 0;
 }
 
 static void set_cloexec(int fd)
@@ -196,13 +232,29 @@ static void append_log_fmt(const char *fmt, ...)
     fclose(logfile);
 }
 
-static long calc_elapsed(const struct timespec *start)
+static double mono_now(void)
 {
     struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
-        return 0;
-    long sec = (long)(now.tv_sec - start->tv_sec);
-    return sec < 0 ? 0 : sec;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+static void settle_pause(struct Task *t)
+{
+    if (t->paused_timing) {
+        t->paused_secs += mono_now() - t->pause_started;
+        t->paused_timing = 0;
+    }
+}
+
+/* 有效运行时间：扣除暂停的几段，暂停期间读数完全冻结。 */
+static double active_elapsed(const struct Task *t)
+{
+    double now = mono_now();
+    double e = now - t->start_ts - t->paused_secs;
+    if (t->paused_timing)
+        e -= now - t->pause_started;
+    return e > 0 ? e : 0;
 }
 
 static long elapsed_ms(const struct timespec *from)
@@ -231,6 +283,12 @@ static int active_task_count(void)
         if (tasks[i].state != TASK_EMPTY && !is_task_reusable(&tasks[i]))
             count++;
     return count;
+}
+
+/* 只有运行 / 暂停中的卡片才展开两行仪表，结束的卡片保持紧凑定格。 */
+static int task_show_meters(const struct Task *t)
+{
+    return t->state != TASK_EMPTY && is_task_active(t) && !t->exited;
 }
 
 /* 读取主进程 /proc/<pid>/status 中的 State 和 VmRSS（kB）。 */
@@ -277,6 +335,56 @@ static void refresh_all_proc(void)
     for (int i = 0; i < MAX_TASKS; i++)
         if (is_task_active(&tasks[i]) && !tasks[i].exited)
             update_proc_info(&tasks[i]);
+}
+
+/* 每 SAMPLE_MS 推一格吞吐曲线与状态时间轴：运行记 R，暂停记 P。 */
+static void sample_active_tasks(void)
+{
+    for (int i = 0; i < MAX_TASKS; i++) {
+        struct Task *t = &tasks[i];
+        if (t->state == TASK_EMPTY || t->exited || !is_task_active(t))
+            continue;
+        memmove(t->spark, t->spark + 1, sizeof(t->spark) - sizeof(t->spark[0]));
+        t->spark[SPARK_N - 1] = t->tick_bytes;
+        if (t->tick_bytes > t->peak_bytes)
+            t->peak_bytes = t->tick_bytes;
+        t->tick_bytes = 0;
+        memmove(t->tl, t->tl + 1, TL_N - 1);
+        t->tl[TL_N - 1] = (t->state == TASK_PAUSED) ? 'P' : 'R';
+    }
+}
+
+/* 把字节速率格式化成最多 7 列的短文本。 */
+static void fmt_rate(unsigned long bps, char *out, size_t cap)
+{
+    if (bps < 1000UL)
+        snprintf(out, cap, "%luB/s", bps);
+    else if (bps < 100000UL)
+        snprintf(out, cap, "%.1fK/s", (double)bps / 1000.0);
+    else
+        snprintf(out, cap, "%.0fK/s", (double)bps / 1000.0);
+}
+
+/* 用 ▁▂▃▄▅▆▇█ 画最近 SPARK_N 个采样窗口的相对吞吐。 */
+static void render_spark(const unsigned long *spark, int n, char *out, size_t cap)
+{
+    static const char *bars[8] = {"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+    unsigned long mx = 0;
+    for (int i = 0; i < n; i++)
+        if (spark[i] > mx)
+            mx = spark[i];
+    size_t o = 0;
+    for (int i = 0; i < n && o + 4 < cap; i++) {
+        int lv = 0;
+        if (mx > 0 && spark[i] > 0) {
+            lv = (int)(spark[i] * 7UL / mx);
+            if (lv < 1)
+                lv = 1;
+        }
+        memcpy(out + o, bars[lv], 3);
+        o += 3;
+    }
+    out[o] = '\0';
 }
 
 /* 按终端显示宽度截断 UTF-8 字符串，防止中文截成半字节。 */
@@ -358,7 +466,7 @@ static void render_card(int idx, const struct Task *t, int is_sel)
     if (t->state != TASK_EMPTY) {
         char info[160], clipped[120];
         if (!t->exited && is_task_active(t)) {
-            long sec = calc_elapsed(&t->start_mono);
+            long sec = (long)active_elapsed(t);
             char mem[16];
             if (t->vm_rss_kb >= 0)
                 snprintf(mem, sizeof mem, "%.1fM", (double)t->vm_rss_kb / 1024.0);
@@ -381,6 +489,61 @@ static void render_card(int idx, const struct Task *t, int is_sel)
                 printf(" %sERR:%d%s", RED, t->err_lines, END);
             printf("\033[%dG%s│%s\033[K\n", CARD_RIGHT_COL, edge, END);
         }
+    }
+
+    /* 两行实时仪表：进度条（报时含下次倒计时）+ 吞吐曲线 / 状态时间轴 */
+    if (task_show_meters(t)) {
+        const int bar_w = 14;
+        char label[32], extra[32], spark[SPARK_N * 3 + 1], peak[32], pclip[32];
+        if (t->choice == '1' || t->choice == '3') {
+            int pct = t->count > 0 ? t->prog_cur * 100 / t->count : 0;
+            int filled = t->count > 0 ? pct * bar_w / 100 : 0;
+            if (filled > bar_w)
+                filled = bar_w;
+            snprintf(label, sizeof label, "第%d/%d次", t->prog_cur, t->count);
+            double left = (double)t->interval - (active_elapsed(t) - t->prog_mark);
+            if (left < 0)
+                left = 0;
+            if (t->prog_cur >= t->count)
+                snprintf(extra, sizeof extra, "收尾中");
+            else
+                snprintf(extra, sizeof extra, "下次 %.1fs", left);
+            printf("\033[2K%s  │%s  %s进度 %s%s%s%s ", edge, END, GRAY, END, DIM, label, END);
+            printf("%s", t->state == TASK_PAUSED ? YELLOW : GREEN);
+            for (int i = 0; i < bar_w; i++)
+                fputs(i < filled ? "█" : "░", stdout);
+            printf("%s %3d%%   %s%s%s", END, pct, GRAY, extra, END);
+        } else {
+            int span = bar_w - 2;
+            int pos = span > 0 ? (int)(active_elapsed(t) * 6.0) % (2 * span) : 0;
+            if (pos > span)
+                pos = 2 * span - pos;
+            snprintf(extra, sizeof extra, "输出 %d 行", t->total_lines);
+            printf("\033[2K%s  │%s  %s进度 %s%s执行中%s ", edge, END, GRAY, END, DIM, END);
+            printf("%s", t->state == TASK_PAUSED ? YELLOW : CYAN);
+            for (int i = 0; i < bar_w; i++)
+                fputs(i == pos || i == pos + 1 ? "█" : "░", stdout);
+            printf("%s  %s%s%s", END, GRAY, extra, END);
+        }
+        printf("\033[%dG%s│%s\033[K\n", CARD_RIGHT_COL, edge, END);
+
+        render_spark(t->spark, SPARK_N, spark, sizeof spark);
+        fmt_rate(t->peak_bytes * (1000UL / SAMPLE_MS), peak, sizeof peak);
+        clip_utf8_cols(peak, pclip, sizeof pclip, 7);
+        printf("\033[2K%s  │%s  %s吞吐 %s", edge, END, GRAY, END);
+        printf("%s%s%s", t->state == TASK_PAUSED ? GRAY : CYAN, spark, END);
+        printf("%s 峰值 %s%s%s", GRAY, END, pclip, END);
+        printf("  %s状态 %s", GRAY, END);
+        for (int i = 0; i < TL_N; i++) {
+            char c = t->tl[i];
+            if (c == 'R')
+                printf("%s█%s", GREEN, END);
+            else if (c == 'P')
+                printf("%s▒%s", YELLOW, END);
+            else
+                printf("%s·%s", GRAY, END);
+        }
+        printf("\033[%dG%s│%s\033[K\n", CARD_RIGHT_COL, edge, END);
     }
 
     printf("%s  ├─────────────────┬────────────────┬─────────────────┤%s\033[K\n", edge, END);
@@ -418,8 +581,12 @@ static void render_dashboard(int rows, int cols)
     // 标题和提示 2 行、每张卡片 5 行、有任务的卡片再加 1 行、
     // 工具栏 3 行、输出标题 1 行。末行不换行，避免推动终端滚屏。
     int fixed_rows = 2 + MAX_TASKS * 5 + 3 + 1;
-    for (int i = 0; i < MAX_TASKS; i++)
-        fixed_rows += tasks[i].state != TASK_EMPTY;
+    for (int i = 0; i < MAX_TASKS; i++) {
+        if (tasks[i].state != TASK_EMPTY)
+            fixed_rows++;
+        if (task_show_meters(&tasks[i]))
+            fixed_rows += 2;
+    }
 
     if (rows < fixed_rows || cols < CARD_RIGHT_COL) {
         char message[120];
@@ -550,106 +717,787 @@ static const char *task_name(int choice)
     return "未知任务";
 }
 
-/* 保留精确 PID 日志匹配。 */
-static int log_matches(const char *line, const char *filter)
-{
-    if (strspn(filter, "0123456789") == strlen(filter)) {
-        const char *pid = strstr(line, "PID=");
-        if (!pid)
-            return 0;
-        pid += strlen("PID=");
-        size_t length = strcspn(pid, " \t\r\n]");
-        return strlen(filter) == length && strncmp(pid, filter, length) == 0;
-    }
-    return strstr(line, filter) != NULL;
-}
+/* ===================== 任务日志浏览器 ===================== */
 
-static int extract_log_pid(const char *line, char *out, size_t size)
+#define MAX_LOG_RECS 200
+#define MAX_LOG_LINES 6000
+#define LOG_LINE_LEN 1024
+#define WRAP_SEGS 4096
+#define WRAP_LEN 640
+
+struct LogRec {
+    char name[64];
+    char pid[24];
+    char when[24];
+    char status[16];
+    char result[32];
+    char duration[12];
+    int ok;                 /* 1 成功 / 0 失败或终止 / -1 未结束或未知 */
+    int first_line;         /* 在 log_lines 中的起始下标 */
+    int line_count;
+};
+
+struct LogView {
+    int sel, top, scroll, hits, jump;
+    int searching;
+    int wrap_sel, wrap_width;
+    char filter[64];
+    char search_buf[64];
+};
+
+static char log_lines[MAX_LOG_LINES][LOG_LINE_LEN];
+static struct LogRec log_recs[MAX_LOG_RECS];
+static int log_rec_count;
+static int log_line_count;
+
+static char log_wrap[WRAP_SEGS][WRAP_LEN];
+static unsigned char log_wrap_kind[WRAP_SEGS];   /* 0 标准输出 / 1 成功 / 2 错误 / 3 说明 */
+static int log_wrap_count;
+
+static int decode_utf8(const char *s, unsigned int *cp)
 {
-    const char *p = strstr(line, "PID=");
-    if (!p)
-        return 0;
-    p += 4;
-    size_t len = strcspn(p, " \t\r\n]");
-    if (len == 0 || len >= size)
-        return 0;
-    memcpy(out, p, len);
-    out[len] = '\0';
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        *cp = ((unsigned int)(c & 0x1F) << 6) | (unsigned int)(s[1] & 0x3F);
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        *cp = ((unsigned int)(c & 0x0F) << 12) |
+              ((unsigned int)(s[1] & 0x3F) << 6) | (unsigned int)(s[2] & 0x3F);
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        *cp = ((unsigned int)(c & 0x07) << 18) | ((unsigned int)(s[1] & 0x3F) << 12) |
+              ((unsigned int)(s[2] & 0x3F) << 6) | (unsigned int)(s[3] & 0x3F);
+        return 4;
+    }
+    *cp = c;
     return 1;
 }
 
-static int pid_in_list(char pids[][24], int count, const char *pid)
+/* 终端列宽：CJK 全角占 2 列；制表/方块/箭头/勾叉等符号占 1 列。 */
+static int cp_width(unsigned int cp)
 {
-    for (int i = 0; i < count; i++)
-        if (strcmp(pids[i], pid) == 0)
+    if (cp < 0x20 || cp == 0x7F)
+        return 0;
+    if (cp < 0x7F)
+        return 1;
+    if ((cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+        (cp >= 0x20000 && cp <= 0x3FFFD))
+        return 2;
+    return 1;
+}
+
+static int text_cols(const char *s)
+{
+    int cols = 0;
+    while (*s) {
+        unsigned int cp;
+        int len = decode_utf8(s, &cp);
+        cols += cp_width(cp);
+        s += len;
+    }
+    return cols;
+}
+
+static void clip_width(const char *src, char *dst, size_t cap, int max_cols)
+{
+    size_t o = 0;
+    int cols = 0;
+    if (cap == 0)
+        return;
+    while (*src && o + 1 < cap) {
+        unsigned int cp;
+        int len = decode_utf8(src, &cp);
+        int w = cp_width(cp);
+        if (cols + w > max_cols)
+            break;
+        if (w == 0) {
+            src += len;
+            continue;
+        }
+        if (o + (size_t)len >= cap)
+            break;
+        memcpy(dst + o, src, (size_t)len);
+        o += (size_t)len;
+        cols += w;
+        src += len;
+    }
+    dst[o] = '\0';
+}
+
+static void print_cell(const char *s, int width)
+{
+    if (width < 0)
+        width = 0;
+    char buf[LOG_LINE_LEN + 1];
+    clip_width(s, buf, sizeof buf, width);
+    fputs(buf, stdout);
+    int w = text_cols(buf);
+    for (int i = w; i < width; i++)
+        putchar(' ');
+}
+
+static int ascii_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+}
+
+static const char *find_ci(const char *hay, const char *needle)
+{
+    size_t nl = strlen(needle);
+    if (nl == 0)
+        return hay;
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               ascii_lower((unsigned char)p[i]) == ascii_lower((unsigned char)needle[i]))
+            i++;
+        if (i == nl)
+            return p;
+    }
+    return NULL;
+}
+
+static int is_log_header(const char *line)
+{
+    return strncmp(line, "任务 ", strlen("任务 ")) == 0 && strstr(line, "PID=") != NULL;
+}
+
+static void copy_field(const char *src, size_t len, char *dst, size_t cap)
+{
+    if (cap == 0)
+        return;
+    while (len > 0 && (*src == ' ' || *src == '\t')) {
+        src++;
+        len--;
+    }
+    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t'))
+        len--;
+    if (len >= cap)
+        len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static int month_index(const char *mon)
+{
+    static const char *names[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    for (int i = 0; i < 12; i++)
+        if (strncmp(mon, names[i], 3) == 0)
+            return i + 1;
+    return 0;
+}
+
+/* 解析一行 "任务 名称  PID=123  Sun Dec 28 21:35:20 2026"。 */
+static void parse_log_header(const char *line, struct LogRec *r)
+{
+    const char *p = line + strlen("任务 ");
+    const char *pidmark = strstr(p, "PID=");
+    if (!pidmark)
+        return;
+    const char *name_end = pidmark;
+    while (name_end > p && (name_end[-1] == ' ' || name_end[-1] == '\t'))
+        name_end--;
+    const char *br = memchr(p, '[', (size_t)(name_end - p));
+    if (br) {
+        const char *be = memchr(br, ']', (size_t)(name_end - br));
+        if (be)
+            name_end = br;
+    }
+    copy_field(p, (size_t)(name_end - p), r->name, sizeof r->name);
+    const char *pid = pidmark + 4;
+    size_t plen = strcspn(pid, " \t\r\n");
+    if (plen >= sizeof r->pid)
+        plen = sizeof r->pid - 1;
+    memcpy(r->pid, pid, plen);
+    r->pid[plen] = '\0';
+
+    char mon[8] = "", hms[16] = "";
+    int day = 0;
+    const char *date = pid + plen;
+    if (sscanf(date, " %*s %7s %d %15s", mon, &day, hms) == 3) {
+        int m = month_index(mon);
+        char hm[8] = "";
+        memcpy(hm, hms, 5);
+        hm[5] = '\0';
+        if (m > 0)
+            snprintf(r->when, sizeof r->when, "%02d-%02d %s", m, day, hm);
+        else
+            snprintf(r->when, sizeof r->when, "%.18s", hms);
+    } else {
+        r->when[0] = '\0';
+    }
+    snprintf(r->status, sizeof r->status, "未结束");
+    snprintf(r->result, sizeof r->result, "-");
+    snprintf(r->duration, sizeof r->duration, "--:--");
+    r->ok = -1;
+}
+
+/* 从 "任务结束：..." 一行提取状态、退出码/信号和耗时。 */
+static void parse_log_end(struct LogRec *r, const char *line)
+{
+    const char *p = strstr(line, "任务结束");
+    if (!p)
+        return;
+    if (strstr(p, "已完成")) {
+        snprintf(r->status, sizeof r->status, "已完成");
+        r->ok = 1;
+    } else if (strstr(p, "执行失败")) {
+        snprintf(r->status, sizeof r->status, "失败");
+        r->ok = 0;
+    } else if (strstr(p, "已终止")) {
+        snprintf(r->status, sizeof r->status, "终止");
+        r->ok = 0;
+    } else if (strstr(p, "退出码")) {
+        int code = 0;
+        if (sscanf(strstr(p, "退出码") + strlen("退出码"), " %d", &code) == 1) {
+            r->ok = (code == 0);
+            snprintf(r->status, sizeof r->status, "%s", code == 0 ? "已完成" : "失败");
+        }
+    } else if (strstr(p, "信号")) {
+        r->ok = 0;
+        snprintf(r->status, sizeof r->status, "终止");
+    }
+    const char *res = strstr(p, "退出码");
+    size_t skip = strlen("退出码");
+    if (!res) {
+        res = strstr(p, "信号");
+        skip = strlen("信号");
+    }
+    if (res) {
+        const char *e = res + skip;
+        while (*e && (unsigned char)*e < 0x80 && *e != ',' && *e != '\n' && *e != '\r' &&
+               (size_t)(e - res) < sizeof r->result - 1)
+            e++;
+        copy_field(res, (size_t)(e - res), r->result, sizeof r->result);
+    }
+    const char *dur = strstr(p, "耗时");
+    if (dur) {
+        dur += strlen("耗时");
+        while (*dur == ' ' || *dur == '\t')
+            dur++;
+        size_t dl = 0;
+        while (dur[dl] && dur[dl] != '\n' && dur[dl] != '\r' && dur[dl] != ' ' && dl < 10)
+            dl++;
+        if (dl > 0 && dl < sizeof r->duration) {
+            memcpy(r->duration, dur, dl);
+            r->duration[dl] = '\0';
+        }
+    }
+}
+
+static int record_matches(const struct LogRec *r, const char *filter)
+{
+    if (!filter[0])
+        return 1;
+    if (find_ci(r->name, filter) || find_ci(r->pid, filter) ||
+        find_ci(r->status, filter) || find_ci(r->result, filter))
+        return 1;
+    for (int i = 0; i < r->line_count; i++)
+        if (find_ci(log_lines[r->first_line + i], filter))
             return 1;
     return 0;
 }
 
-static void show_log(void)
+static int load_log_file(void)
 {
-    FILE *file = fopen("tasks.log", "r");
-    if (!file) {
-        if (errno == ENOENT)
-            puts("还没有任务记录。");
-        else
-            perror("读取日志");
-        return;
+    log_rec_count = 0;
+    log_line_count = 0;
+    FILE *fp = fopen("tasks.log", "r");
+    if (!fp)
+        return -1;
+    char raw[LOG_LINE_LEN];
+    struct LogRec *cur = NULL;
+    while (fgets(raw, sizeof raw, fp)) {
+        raw[strcspn(raw, "\r\n")] = '\0';
+        char clean[LOG_LINE_LEN];
+        size_t o = 0;
+        for (size_t i = 0; raw[i] && o + 1 < sizeof clean; i++) {
+            unsigned char c = (unsigned char)raw[i];
+            if (c == '\t')
+                c = ' ';
+            if (c < 0x20)
+                continue;
+            clean[o++] = (char)c;
+        }
+        clean[o] = '\0';
+        if (is_log_header(clean)) {
+            if (log_rec_count >= MAX_LOG_RECS || log_line_count >= MAX_LOG_LINES)
+                break;
+            cur = &log_recs[log_rec_count++];
+            memset(cur, 0, sizeof *cur);
+            cur->first_line = log_line_count;
+            parse_log_header(clean, cur);
+        }
+        if (log_line_count >= MAX_LOG_LINES)
+            break;
+        snprintf(log_lines[log_line_count], LOG_LINE_LEN, "%s", clean);
+        if (cur && log_line_count >= cur->first_line) {
+            cur->line_count++;
+            parse_log_end(cur, clean);
+        }
+        log_line_count++;
     }
-    char filter[128];
-    printf("输入 PID 或任务名称筛选，直接回车显示全部：");
-    if (!fgets(filter, sizeof filter, stdin)) {
-        fclose(file);
-        return;
-    }
-    filter[strcspn(filter, "\n")] = '\0';
-    puts("── 历史记录 tasks.log ──");
-    char line[1024], matched_pids[256][24];
-    int matched_count = 0, show_record = filter[0] == '\0', found = 0;
-    int only_digits = filter[0] != '\0' && strspn(filter, "0123456789") == strlen(filter);
+    fclose(fp);
+    return log_rec_count;
+}
 
-    while (fgets(line, sizeof line, file)) {
-        if (strncmp(line, "任务 ", strlen("任务 ")) == 0 && strstr(line, "PID=")) {
-            show_record = filter[0] == '\0' || log_matches(line, filter);
-            if (show_record) {
-                found++;
-                char pid[24];
-                if (filter[0] != '\0' && !only_digits &&
-                    extract_log_pid(line, pid, sizeof pid) &&
-                    matched_count < 256 && !pid_in_list(matched_pids, matched_count, pid)) {
-                    snprintf(matched_pids[matched_count++], 24, "%s", pid);
+static void wrap_push(const char *s, size_t len, unsigned char kind)
+{
+    if (log_wrap_count >= WRAP_SEGS)
+        return;
+    if (len >= WRAP_LEN)
+        len = WRAP_LEN - 1;
+    memcpy(log_wrap[log_wrap_count], s, len);
+    log_wrap[log_wrap_count][len] = '\0';
+    log_wrap_kind[log_wrap_count] = kind;
+    log_wrap_count++;
+}
+
+/* 把选中记录的全部输出按 pane 宽度折行，并标出每一行的颜色类别。 */
+static void build_wrap(const struct LogRec *r, int width)
+{
+    log_wrap_count = 0;
+    if (width < 8)
+        width = 8;
+    for (int li = 0; li < r->line_count; li++) {
+        const char *raw = log_lines[r->first_line + li];
+        if (li == 0 && is_log_header(raw))
+            continue;   /* 记录头已经在右侧摘要行里显示，不必重复 */
+        const char *p = raw;
+        unsigned char kind = 3;
+        if (strstr(raw, "任务结束")) {
+            kind = (strstr(raw, "已完成") || (strstr(raw, "退出码 0") && !strstr(raw, "执行失败"))) ? 1 : 2;
+        } else if (strstr(raw, "[错误输出]")) {
+            kind = 2;
+        } else if (strstr(raw, "[标准输出]")) {
+            kind = 0;
+        }
+        /* 详情里省掉 [PID=xxx] 前缀，记录头里已经显示 PID */
+        if (strncmp(p, "[PID=", 5) == 0) {
+            const char *e = strchr(p, ']');
+            if (e)
+                p = e + 1;
+            while (*p == ' ')
+                p++;
+        }
+        char seg[WRAP_LEN];
+        size_t sl = 0, sp = 0;   /* sp：当前行最后一个空格之后的位置，用于按词折行 */
+        int cols = 0;
+        while (*p) {
+            unsigned int cp;
+            int len = decode_utf8(p, &cp);
+            int w = cp_width(cp);
+            if (w == 0) {
+                if (cp == '\t' && cols + 1 <= width) {
+                    seg[sl++] = ' ';
+                    cols++;
+                    sp = sl;
+                }
+                p += len;
+                continue;
+            }
+            if (cols + w > width && cols > 0) {
+                if (sp > 0 && sp < sl) {
+                    char tail[WRAP_LEN];
+                    size_t tlen = sl - sp;
+                    memcpy(tail, seg + sp, tlen);
+                    tail[tlen] = '\0';
+                    wrap_push(seg, sp, kind);
+                    memcpy(seg, tail, tlen);
+                    sl = tlen;
+                    cols = text_cols(tail);
+                    sp = 0;
+                    for (size_t k = 0; k < sl; k++)
+                        if (seg[k] == ' ')
+                            sp = k + 1;
+                    if (cols + w > width && cols > 0) {
+                        wrap_push(seg, sl, kind);
+                        sl = 0;
+                        cols = 0;
+                        sp = 0;
+                    }
+                } else {
+                    wrap_push(seg, sl, kind);
+                    sl = 0;
+                    cols = 0;
+                    sp = 0;
                 }
             }
-            if (show_record)
-                fputs(line, stdout);
-            continue;
+            if (sl + (size_t)len >= sizeof seg)
+                break;
+            memcpy(seg + sl, p, (size_t)len);
+            sl += (size_t)len;
+            cols += w;
+            if (cp == ' ')
+                sp = sl;
+            p += len;
         }
-        if (strncmp(line, "[PID=", 5) == 0) {
-            if (filter[0] == '\0') {
-                fputs(line, stdout);
-            } else {
-                char pid[24];
-                if (extract_log_pid(line, pid, sizeof pid) &&
-                    ((only_digits && strcmp(pid, filter) == 0) ||
-                     (!only_digits && pid_in_list(matched_pids, matched_count, pid)))) {
-                    fputs(line, stdout);
-                }
-            }
-            continue;
-        }
-        if (show_record)
-            fputs(line, stdout);
+        wrap_push(seg, sl, kind);
     }
-    if (filter[0] && !found)
-        puts("没有找到匹配记录。");
-    fclose(file);
+    if (log_wrap_count == 0)
+        wrap_push("（无输出记录）", strlen("（无输出记录）"), 3);
+}
+
+static const char *wrap_color(unsigned char kind)
+{
+    if (kind == 1)
+        return GREEN;
+    if (kind == 2)
+        return RED;
+    if (kind == 3)
+        return GRAY;
+    return DIM;
+}
+
+/* 输出一条折行后的详情，搜索命中处黄底高亮，并补齐到右栏宽度。 */
+static void print_wrapped(const char *s, int width, const char *filter, unsigned char kind)
+{
+    const char *base = wrap_color(kind);
+    int used = text_cols(s);
+    fputs(base, stdout);
+    const char *p = s;
+    if (filter[0]) {
+        for (;;) {
+            const char *m = find_ci(p, filter);
+            if (!m)
+                break;
+            fwrite(p, 1, (size_t)(m - p), stdout);
+            fputs("\033[1;30;103m", stdout);
+            fwrite(m, 1, strlen(filter), stdout);
+            fputs(END, stdout);
+            fputs(base, stdout);
+            p = m + strlen(filter);
+        }
+    }
+    fputs(p, stdout);
+    fputs(END, stdout);
+    for (int i = used; i < width; i++)
+        putchar(' ');
+}
+
+static void draw_log_browser(struct LogView *v, int rows, int cols)
+{
+    const int lw = 30;
+    const int rw = cols - lw - 4;       /* 左右各留边距，避免写满最后一列触发自动换行 */
+    const int body_rows = rows - 3;     /* 标题、分隔线、页脚各占 1 行 */
+    const int detail_rows = body_rows - 1;
+
+    if (v->sel >= log_rec_count)
+        v->sel = log_rec_count - 1;
+    if (v->sel < 0)
+        v->sel = 0;
+
+    int per_page = body_rows / 2;
+    if (per_page < 1)
+        per_page = 1;
+    if (v->sel < v->top)
+        v->top = v->sel;
+    if (v->sel >= v->top + per_page)
+        v->top = v->sel - per_page + 1;
+    if (v->top > log_rec_count - per_page)
+        v->top = log_rec_count - per_page;
+    if (v->top < 0)
+        v->top = 0;
+
+    int sel = v->sel;
+    if (log_rec_count > 0) {
+        if (v->wrap_sel != sel || v->wrap_width != rw) {
+            build_wrap(&log_recs[sel], rw);
+            v->wrap_sel = sel;
+            v->wrap_width = rw;
+        }
+    } else {
+        log_wrap_count = 0;
+    }
+    if (v->jump && v->filter[0]) {
+        for (int i = 0; i < log_wrap_count; i++) {
+            if (find_ci(log_wrap[i], v->filter)) {
+                v->scroll = i > 1 ? i - 1 : 0;
+                break;
+            }
+        }
+        v->jump = 0;
+    }
+    int max_scroll = log_wrap_count > detail_rows ? log_wrap_count - detail_rows : 0;
+    if (v->scroll > max_scroll)
+        v->scroll = max_scroll;
+    if (v->scroll < 0)
+        v->scroll = 0;
+
+    printf("\033[H");
+
+    /* 标题行 */
+    char title[96] = "  smenu / 任务日志浏览器";
+    char infobuf[192];
+    if (v->filter[0])
+        snprintf(infobuf, sizeof infobuf, "记录 %d 条  ·  搜索「%s」命中 %d 条 ",
+                 log_rec_count, v->filter, v->hits);
+    else
+        snprintf(infobuf, sizeof infobuf, "记录 %d 条 ", log_rec_count);
+    int tw = text_cols(title);
+    int avail = cols - 2 - tw;
+    char infoc[192];
+    clip_width(infobuf, infoc, sizeof infoc, avail > 0 ? avail : 0);
+    int ic = text_cols(infoc);
+    printf("%s%s%s", CYAN, title, END);
+    for (int i = 0; i < cols - 2 - tw - ic; i++)
+        putchar(' ');
+    printf("%s%s%s\033[K\n", GRAY, infoc, END);
+
+    /* 分隔线 */
+    printf("%s  ", GRAY);
+    for (int i = 0; i < cols - 4; i++)
+        fputs("─", stdout);
+    printf("%s\033[K\n", END);
+
+    /* 左列表 + 右详情 */
+    for (int row = 0; row < body_rows; row++) {
+        char left[128] = "";
+        int left_color = 0;   /* 0 默认 / 1 绿 / 2 红 / 3 灰 / 4 选中高亮 */
+        if (log_rec_count > 0) {
+            int ridx = v->top + row / 2;
+            if (ridx < log_rec_count) {
+                const struct LogRec *r = &log_recs[ridx];
+                if (row % 2 == 0) {
+                    snprintf(left, sizeof left, "%s #%d %s", ridx == sel ? "▶" : " ",
+                             ridx + 1, r->name);
+                    left_color = ridx == sel ? 4 : 0;
+                } else {
+                    const char *mark = r->ok == 1 ? "✓" : (r->ok == 0 ? "✗" : "…");
+                    snprintf(left, sizeof left, "     %s %s %s", mark, r->status, r->duration);
+                    left_color = ridx == sel ? 4 : (r->ok == 1 ? 1 : (r->ok == 0 ? 2 : 3));
+                }
+            }
+        } else if (row == 0) {
+            snprintf(left, sizeof left, "  （还没有任务记录）");
+            left_color = 3;
+        }
+
+        if (left_color == 4)
+            fputs(HOT, stdout);
+        else if (left_color == 1)
+            fputs(GREEN, stdout);
+        else if (left_color == 2)
+            fputs(RED, stdout);
+        else if (left_color == 3)
+            fputs(GRAY, stdout);
+        print_cell(left, lw);
+        if (left_color)
+            fputs(END, stdout);
+        printf("%s│%s ", GRAY, END);
+
+        if (row == 0 && log_rec_count > 0) {
+            const struct LogRec *r = &log_recs[sel];
+            char info[192];
+            int has_res = strcmp(r->result, "-") != 0;
+            int has_dur = strcmp(r->duration, "--:--") != 0;
+            if (has_res && has_dur)
+                snprintf(info, sizeof info, "#%d %s  PID %s  %s  %s  %s  耗时 %s",
+                         sel + 1, r->name, r->pid, r->when, r->status, r->result, r->duration);
+            else if (has_res)
+                snprintf(info, sizeof info, "#%d %s  PID %s  %s  %s  %s",
+                         sel + 1, r->name, r->pid, r->when, r->status, r->result);
+            else if (has_dur)
+                snprintf(info, sizeof info, "#%d %s  PID %s  %s  %s  耗时 %s",
+                         sel + 1, r->name, r->pid, r->when, r->status, r->duration);
+            else
+                snprintf(info, sizeof info, "#%d %s  PID %s  %s  %s",
+                         sel + 1, r->name, r->pid, r->when, r->status);
+            const char *col = r->ok == 1 ? GREEN : (r->ok == 0 ? RED : GRAY);
+            fputs(col, stdout);
+            print_cell(info, rw);
+            fputs(END, stdout);
+        } else if (log_rec_count == 0) {
+            if (row == 1) {
+                fputs(GRAY, stdout);
+                print_cell("按 q 返回控制台", rw);
+                fputs(END, stdout);
+            } else {
+                print_cell("", rw);
+            }
+        } else {
+            int seg = v->scroll + (row - 1);
+            if (seg >= 0 && seg < log_wrap_count)
+                print_wrapped(log_wrap[seg], rw, v->filter, log_wrap_kind[seg]);
+            else
+                print_cell("", rw);
+        }
+        putchar('\n');
+    }
+
+    /* 页脚 */
+    fputs("\033[K", stdout);
+    if (v->searching) {
+        char prompt[160], clipbuf[192];
+        snprintf(prompt, sizeof prompt, "  搜索: %s_   Enter 确认 · Esc 取消", v->search_buf);
+        clip_width(prompt, clipbuf, sizeof clipbuf, cols - 2);
+        printf("%s%s%s", YELLOW, clipbuf, END);
+    } else if (log_rec_count == 0) {
+        printf("  %sq 返回控制台%s", GRAY, END);
+    } else {
+        const char *hint = "  ↑↓ 选记录  PgUp/PgDn 翻页  / 搜索  n 下一个  c 清除搜索  q 返回";
+        char clipbuf[192];
+        clip_width(hint, clipbuf, sizeof clipbuf, cols - 2);
+        printf("%s%s%s", GRAY, clipbuf, END);
+    }
+}
+
+static void log_browser(void)
+{
+    load_log_file();
+    struct LogView v;
+    memset(&v, 0, sizeof v);
+    v.wrap_sel = -1;
+    v.sel = log_rec_count > 0 ? log_rec_count - 1 : 0;   /* 默认选中最新一条 */
+
+    int rows = 24, cols = 80;
+    for (;;) {
+        struct winsize ws;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row && ws.ws_col) {
+            rows = ws.ws_row;
+            cols = ws.ws_col;
+        }
+        if (rows < 14 || cols < 60) {
+            printf("\033[2J\033[H  %s请放大终端窗口至至少 60 列 × 14 行（q 返回）%s", YELLOW, END);
+            int k = key();
+            if (k == 'q' || k == 'Q' || k == 0)
+                return;
+            continue;
+        }
+        draw_log_browser(&v, rows, cols);
+        int c = key();
+        if (c == 'q' || c == 'Q' || c == 0 || c == 27)
+            return;
+        if (log_rec_count == 0)
+            continue;
+        if (c == 256 + 'A' || c == 'k') {
+            if (v.sel > 0)
+                v.sel--;
+            v.scroll = 0;
+            v.jump = 0;
+            v.wrap_sel = -1;
+        } else if (c == 256 + 'B' || c == 'j') {
+            if (v.sel + 1 < log_rec_count)
+                v.sel++;
+            v.scroll = 0;
+            v.jump = 0;
+            v.wrap_sel = -1;
+        } else if (c == KEY_PGUP || c == KEY_PGDN) {
+            int page = rows - 6;
+            if (page < 1)
+                page = 1;
+            v.scroll += (c == KEY_PGDN) ? page : -page;
+            if (v.scroll < 0)
+                v.scroll = 0;
+        } else if (c == '/') {
+            v.searching = 1;
+            v.search_buf[0] = '\0';
+            size_t len = 0;
+            for (;;) {
+                draw_log_browser(&v, rows, cols);
+                int k = key();
+                if (k == '\n') {
+                    v.searching = 0;
+                    snprintf(v.filter, sizeof v.filter, "%s", v.search_buf);
+                    v.hits = 0;
+                    for (int i = 0; i < log_rec_count; i++)
+                        if (record_matches(&log_recs[i], v.filter))
+                            v.hits++;
+                    int found = -1;
+                    if (v.filter[0]) {
+                        for (int i = 0; i < log_rec_count; i++)
+                            if (record_matches(&log_recs[i], v.filter)) {
+                                found = i;
+                                break;
+                            }
+                    }
+                    if (found >= 0) {
+                        v.sel = found;
+                        v.scroll = 0;
+                        v.jump = 1;
+                        v.wrap_sel = -1;
+                    }
+                    break;
+                }
+                if (k == 0 || k == 27) {
+                    v.searching = 0;
+                    break;
+                }
+                if (k == 127 || k == 8) {
+                    if (len > 0) {
+                        len--;
+                        while (len > 0 && ((unsigned char)v.search_buf[len] & 0xC0) == 0x80)
+                            len--;
+                        v.search_buf[len] = '\0';
+                    }
+                    continue;
+                }
+                if ((k >= 32 && k < 127) || k >= 0x80) {
+                    if (len + 1 < sizeof v.search_buf) {
+                        v.search_buf[len++] = (char)k;
+                        v.search_buf[len] = '\0';
+                    }
+                }
+            }
+        } else if (c == 'n' || c == 'N') {
+            if (v.filter[0] && v.hits > 0) {
+                int found = -1;
+                for (int step = 1; step <= log_rec_count; step++) {
+                    int idx = (v.sel + step) % log_rec_count;
+                    if (record_matches(&log_recs[idx], v.filter)) {
+                        found = idx;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    v.sel = found;
+                    v.scroll = 0;
+                    v.jump = 1;
+                    v.wrap_sel = -1;
+                }
+            }
+        } else if (c == 'c' || c == 'C') {
+            v.filter[0] = '\0';
+            v.hits = 0;
+            v.scroll = 0;
+            v.jump = 0;
+            v.wrap_sel = -1;
+        }
+    }
+}
+
+/* 分小段睡：被 SIGSTOP 冻住时最多只损失 100ms 剩余等待，暂停不会白等完。 */
+static void active_sleep(double seconds)
+{
+    while (seconds > 0) {
+        double step = seconds > 0.1 ? 0.1 : seconds;
+        struct timespec ts;
+        ts.tv_sec = (time_t)step;
+        ts.tv_nsec = (long)((step - (double)ts.tv_sec) * 1e9);
+        nanosleep(&ts, NULL);
+        seconds -= step;
+    }
 }
 
 static void run_task_child(int choice, int interval, int count, const char *custom_cmd)
 {
     if (choice == '1') {
         for (int i = 1; i <= count; i++) {
-            sleep((unsigned int)interval);
+            active_sleep((double)interval);
             time_t now = time(NULL);
             char clock_buf[16];
             strftime(clock_buf, sizeof clock_buf, "%H:%M:%S", localtime(&now));
@@ -686,7 +1534,7 @@ static void run_task_child(int choice, int interval, int count, const char *cust
                    previous < 0 ? 0 : entries - previous);
             previous = entries;
             if (i < 60)
-                sleep(2);
+                active_sleep(2.0);
         }
         _exit(0);
     } else if (choice == '5') {
@@ -722,6 +1570,16 @@ static void maybe_finalize_task(struct Task *t)
 {
     if (!t->exited || t->out.fd >= 0 || t->err.fd >= 0 || !is_task_active(t))
         return;
+    if (t->paused_timing)
+        settle_pause(t);
+    /* 快速任务可能在一个采样周期内就结束，收尾时把剩余字节记进最后一格。 */
+    if (t->tick_bytes > 0) {
+        memmove(t->spark, t->spark + 1, sizeof(t->spark) - sizeof(t->spark[0]));
+        t->spark[SPARK_N - 1] = t->tick_bytes;
+        if (t->tick_bytes > t->peak_bytes)
+            t->peak_bytes = t->tick_bytes;
+        t->tick_bytes = 0;
+    }
     if (WIFEXITED(t->wait_status)) {
         int code = WEXITSTATUS(t->wait_status);
         t->state = code == 0 ? TASK_DONE : TASK_FAILED;
@@ -734,11 +1592,14 @@ static void maybe_finalize_task(struct Task *t)
     t->vm_rss_kb = -1;
     t->done_seq = ++done_counter;
     if (t->state == TASK_DONE)
-        append_log_fmt("[PID=%ld] 任务结束：已完成，%s\n", (long)t->pid, t->result);
+        append_log_fmt("[PID=%ld] 任务结束：已完成，%s，耗时 %02ld:%02ld\n",
+                       (long)t->pid, t->result, t->elapsed_sec / 60, t->elapsed_sec % 60);
     else if (t->state == TASK_FAILED)
-        append_log_fmt("[PID=%ld] 任务结束：执行失败，%s\n", (long)t->pid, t->result);
+        append_log_fmt("[PID=%ld] 任务结束：执行失败，%s，耗时 %02ld:%02ld\n",
+                       (long)t->pid, t->result, t->elapsed_sec / 60, t->elapsed_sec % 60);
     else
-        append_log_fmt("[PID=%ld] 任务结束：已终止，%s\n", (long)t->pid, t->result);
+        append_log_fmt("[PID=%ld] 任务结束：已终止，%s，耗时 %02ld:%02ld\n",
+                       (long)t->pid, t->result, t->elapsed_sec / 60, t->elapsed_sec % 60);
     push_feed("[%d] PID=%ld %s", t->slot, (long)t->pid, t->result);
 }
 
@@ -754,7 +1615,8 @@ static void reap_children(void)
             if (tasks[i].state != TASK_EMPTY && !tasks[i].exited && tasks[i].pid == p) {
                 tasks[i].exited = 1;
                 tasks[i].wait_status = status;
-                tasks[i].elapsed_sec = calc_elapsed(&tasks[i].start_mono);
+                settle_pause(&tasks[i]);
+                tasks[i].elapsed_sec = (long)(active_elapsed(&tasks[i]) + 0.5);
                 snprintf(tasks[i].proc_state, sizeof tasks[i].proc_state, "-");
                 tasks[i].vm_rss_kb = -1;
                 maybe_finalize_task(&tasks[i]);
@@ -771,6 +1633,22 @@ static void record_finished_line(struct Task *t, struct StreamBuf *sb, int is_er
         sb->partial_len--;
     sb->partial[sb->partial_len] = '\0';
     push_feed("[%d] %s%s", t->slot, tag, sb->partial);
+    t->total_lines++;
+    if (!is_err && t->choice == '1') {
+        int n;
+        if (sscanf(sb->partial, "第 %d 次报时", &n) == 1 && n > 0) {
+            t->prog_cur = n;
+            t->prog_mark = active_elapsed(t);
+        }
+    }
+    if (!is_err && t->choice == '3') {
+        int n, tot;
+        if (sscanf(sb->partial, "扫描 %d/%d", &n, &tot) == 2 && n > 0 && tot > 0) {
+            t->prog_cur = n;
+            t->count = tot;
+            t->prog_mark = active_elapsed(t);
+        }
+    }
     if (is_err)
         t->err_lines++;
     sb->partial_len = 0;
@@ -784,6 +1662,8 @@ static void drain_stream(struct Task *t, struct StreamBuf *sb, int is_err)
     for (;;) {
         ssize_t n = read(sb->fd, buf, sizeof buf);
         if (n > 0) {
+            t->tick_bytes += (unsigned long)n;
+            t->total_bytes += (unsigned long long)n;
             char logbuf[4096];
             size_t lp = 0;
             for (ssize_t i = 0; i < n; i++) {
@@ -931,7 +1811,18 @@ static int submit_task(int choice, int interval, int count, const char *custom_c
     t->err.fd = err_pipe[0];
     t->err.at_line_start = 1;
     t->vm_rss_kb = -1;
-    clock_gettime(CLOCK_MONOTONIC, &t->start_mono);
+    t->choice = choice;
+    if (choice == '1') {
+        t->interval = interval;
+        t->count = count;
+    } else if (choice == '3') {
+        /* 目录监控固定每 2 秒一轮、共 60 轮，仪表按已知总量画进度条。 */
+        t->interval = 2;
+        t->count = 60;
+    }
+    t->start_ts = mono_now();
+    for (int k = 0; k < TL_N; k++)
+        t->tl[k] = ' ';
     update_proc_info(t);
 
     selected_row = idx;
@@ -956,12 +1847,17 @@ static void control_task(struct Task *t, int cmd)
     if (cmd == 'p' || cmd == 'P') {
         if (send_task_signal(t, SIGSTOP) == 0) {
             t->state = TASK_PAUSED;
+            if (!t->paused_timing) {
+                t->pause_started = mono_now();
+                t->paused_timing = 1;
+            }
             selected_action = 1;
             update_proc_info(t);
             notice[0] = '\0';
         }
     } else if (cmd == 'r' || cmd == 'R') {
         if (send_task_signal(t, SIGCONT) == 0) {
+            settle_pause(t);
             t->state = TASK_RUNNING;
             selected_action = 0;
             update_proc_info(t);
@@ -1050,7 +1946,8 @@ static void cleanup_all_tasks(void)
             if (waitpid(t->pid, &st, 0) == t->pid) {
                 t->exited = 1;
                 t->wait_status = st;
-                t->elapsed_sec = calc_elapsed(&t->start_mono);
+                settle_pause(t);
+                t->elapsed_sec = (long)(active_elapsed(t) + 0.5);
             }
         }
         if (t->out.fd >= 0)
@@ -1085,12 +1982,7 @@ static void trigger_toolbar_item(int idx, int *need_full_clear)
             set_notice("有任务运行中，请先结束或按 K 终止后再查看日志");
             return;
         }
-        keyboard(0);
-        printf("\033[2J\033[H");
-        show_log();
-        printf("\n  回车返回菜单 ");
-        getchar();
-        keyboard(1);
+        log_browser();
         *need_full_clear = 1;
         notice[0] = '\0';
     } else if (idx == 1) {
@@ -1182,8 +2074,9 @@ static void handle_key_event(int c, int *need_full_clear)
 
 static void run_dashboard(void)
 {
-    struct timespec last_refresh;
+    struct timespec last_refresh, last_sample;
     clock_gettime(CLOCK_MONOTONIC, &last_refresh);
+    clock_gettime(CLOCK_MONOTONIC, &last_sample);
     int need_redraw = 1, need_full_clear = 1;
     int rows = 24, cols = 80;
     keyboard(1);
@@ -1256,6 +2149,11 @@ static void run_dashboard(void)
         }
         if (fds[0].revents & POLLIN) {
             handle_key_event(key(), &need_full_clear);
+            need_redraw = 1;
+        }
+        if (active_task_count() > 0 && elapsed_ms(&last_sample) >= SAMPLE_MS) {
+            sample_active_tasks();
+            clock_gettime(CLOCK_MONOTONIC, &last_sample);
             need_redraw = 1;
         }
         if (active_task_count() > 0 && elapsed_ms(&last_refresh) >= REFRESH_INTERVAL_MS) {
